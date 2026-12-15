@@ -31,4 +31,10 @@ void gemm_v4_omp_general(int m, int n, int k,
                          const double *B, int ldb,
                          double *C, int ldc);
 
+/* C += A * B（不清零 C），供 2D SUMMA 按 K 面板分步累加使用 */
+void gemm_v4_omp_accumulate(int m, int n, int k,
+                            const double *A, int lda,
+                            const double *B, int ldb,
+                            double *C, int ldc);
+
 #endif

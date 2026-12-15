@@ -135,10 +135,12 @@ static void macro_kernel(int mc, int nc, int kc, const double *Ap,
 static void gemm_packed(int m, int n, int k,
                         const double *A, int lda,
                         const double *B, int ldb,
-                        double *C, int ldc, int parallel)
+                        double *C, int ldc, int parallel, int zero_c)
 {
-    for (int i = 0; i < m; i++)
-        memset(C + (size_t)i * ldc, 0, sizeof(double) * n);
+    if (zero_c) {
+        for (int i = 0; i < m; i++)
+            memset(C + (size_t)i * ldc, 0, sizeof(double) * n);
+    }
 
     double *Bp = aligned_alloc(64, sizeof(double) * KC * NC);
 
@@ -174,12 +176,12 @@ static void gemm_packed(int m, int n, int k,
 
 void gemm_v3_simd(int n, const double *A, const double *B, double *C)
 {
-    gemm_packed(n, n, n, A, n, B, n, C, n, 0);
+    gemm_packed(n, n, n, A, n, B, n, C, n, 0, 1);
 }
 
 void gemm_v4_omp(int n, const double *A, const double *B, double *C)
 {
-    gemm_packed(n, n, n, A, n, B, n, C, n, 1);
+    gemm_packed(n, n, n, A, n, B, n, C, n, 1, 1);
 }
 
 void gemm_v4_omp_general(int m, int n, int k,
@@ -187,5 +189,13 @@ void gemm_v4_omp_general(int m, int n, int k,
                          const double *B, int ldb,
                          double *C, int ldc)
 {
-    gemm_packed(m, n, k, A, lda, B, ldb, C, ldc, 1);
+    gemm_packed(m, n, k, A, lda, B, ldb, C, ldc, 1, 1);
+}
+
+void gemm_v4_omp_accumulate(int m, int n, int k,
+                            const double *A, int lda,
+                            const double *B, int ldb,
+                            double *C, int ldc)
+{
+    gemm_packed(m, n, k, A, lda, B, ldb, C, ldc, 1, 0);
 }

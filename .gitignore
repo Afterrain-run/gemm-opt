@@ -1,4 +1,6 @@
 bench
 mpi_gemm
+mpi_summa
+roofline_bench
 *.o
 __pycache__/

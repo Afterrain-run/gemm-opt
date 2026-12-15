@@ -1,0 +1,11 @@
+level,threads,working_set_kb,gbps
+L1_read,1,16,81.93
+L2_read,1,128,84.00
+L3_read,1,16384,22.28
+DRAM_read,1,131072,12.20
+DRAM_triad,1,393216,11.90
+L1_read,2,32,171.89
+L2_read,2,256,163.97
+L3_read,2,32768,40.90
+DRAM_read,2,262144,23.73
+DRAM_triad,2,393216,22.95
