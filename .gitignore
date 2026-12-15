@@ -1,0 +1,4 @@
+bench
+mpi_gemm
+*.o
+__pycache__/
