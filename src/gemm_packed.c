@@ -1,27 +1,5 @@
 /*
- * gemm_packed.c - v3 / v4：BLIS 风格的高性能 GEMM
- *
- * 核心思想（参考 Goto & van de Geijn, "Anatomy of High-Performance Matrix
- * Multiplication", 以及 BLIS 框架）：
- *
- *   for jc in 0..n step NC          <- B 的列块，KC x NC 打包后放进 L3
- *     for pc in 0..k step KC        <- 公共维度分块
- *       pack B[pc:pc+KC, jc:jc+NC] -> Bp
- *       for ic in 0..m step MC      <- A 的行块，MC x KC 打包后放进 L2   (v4: OpenMP 并行这一层)
- *         pack A[ic:ic+MC, pc:pc+KC] -> Ap
- *         for jr in 0..NC step NR   <- B 的一个 KC x NR 微面板留在 L1
- *           for ir in 0..MC step MR
- *             micro-kernel: C[MR x NR] += Ap[MR x KC] * Bp[KC x NR]   <- 寄存器
- *
- * 微内核 6x8：C 的 6x8 小块 = 12 个 256-bit ymm 寄存器（每个 4 个 double），
- * 加上 2 个寄存器装 B 的一行 (8 个 double)、1 个寄存器广播 A 的元素，
- * 共 15 个，正好不超过 AVX2 的 16 个 ymm 寄存器。
- * 每次迭代：2 次 load + 6 次 broadcast + 12 条 FMA，FMA 占主导，
- * Haswell 每周期可发射 2 条 FMA，12 个独立累加器也足以掩盖 FMA 的 5 周期延迟
- * （需要 >= 2 * 5 = 10 条独立的 FMA 在飞）。
- *
- * 打包（packing）的作用：把 A/B 子块重排成微内核按顺序读取的连续内存，
- * 消除 TLB miss 和跨步访问，边界处补零，使微内核无需处理边界。
+ * gemm_packed.c - v3 / v4：BLIS 风格的高性能 GEMM，及供 SUMMA 融合广播使用的 prepacked 接口
  */
 #include <immintrin.h>
 #include <stdlib.h>
@@ -30,11 +8,11 @@
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
-#define MR 6
-#define NR 8
-#define MC 72   /* MC*KC*8 = 144 KB，放进 L2 (Haswell 每核 256 KB) */
-#define KC 256  /* KC*NR*8 = 16 KB，B 的微面板放进 L1d (32 KB) */
-#define NC 2048 /* KC*NC*8 = 4 MB，放进 L3 */
+#define MR GEMM_MR
+#define NR GEMM_NR
+#define MC GEMM_MC
+#define KC GEMM_KC
+#define NC GEMM_NC
 
 /* 把 A 的 mc x kc 子块打包成若干个 MR 行的面板，每个面板按列存储 */
 static void pack_A(int mc, int kc, const double *A, int lda, double *Ap)
@@ -50,13 +28,35 @@ static void pack_A(int mc, int kc, const double *A, int lda, double *Ap)
 }
 
 /* 把 B 的 kc x nr 列条带打包成一个 NR 宽的微面板，按行存储 */
-static void pack_B_panel(int kc, int nr, const double *B, int ldb, double *Bp)
+static void pack_B_micro(int kc, int nr, const double *B, int ldb, double *Bp)
 {
     for (int p = 0; p < kc; p++) {
         const double *b = B + (size_t)p * ldb;
         int j = 0;
         for (; j < nr; j++) *Bp++ = b[j];
         for (; j < NR; j++) *Bp++ = 0.0;
+    }
+}
+
+void gemm_pack_A_panel(int m, int k, const double *A, int lda, double *Ap)
+{
+#pragma omp parallel for schedule(static) if (m >= MC * 2)
+    for (int i = 0; i < m; i += MR) {
+        const int mr = MIN(MR, m - i);
+        double *dst = Ap + (size_t)i * k;
+        for (int p = 0; p < k; p++) {
+            int r = 0;
+            for (; r < mr; r++) *dst++ = A[(size_t)(i + r) * lda + p];
+            for (; r < MR; r++) *dst++ = 0.0;
+        }
+    }
+}
+
+void gemm_pack_B_panel(int k, int n, const double *B, int ldb, double *Bp)
+{
+#pragma omp parallel for schedule(static) if (n >= NR * 16)
+    for (int jp = 0; jp < n; jp += NR) {
+        pack_B_micro(k, MIN(NR, n - jp), B + jp, ldb, Bp + (size_t)jp * k);
     }
 }
 
@@ -144,23 +144,20 @@ static void gemm_packed(int m, int n, int k,
 
     double *Bp = aligned_alloc(64, sizeof(double) * KC * NC);
 
-    /* parallel == 0 时 if 子句使并行区只有 1 个线程，等价于串行代码 */
 #pragma omp parallel if (parallel)
     {
-        double *Ap = aligned_alloc(64, sizeof(double) * MC * KC); /* 每线程私有 */
+        double *Ap = aligned_alloc(64, sizeof(double) * MC * KC);
         for (int jc = 0; jc < n; jc += NC) {
             const int nc = MIN(NC, n - jc);
             for (int pc = 0; pc < k; pc += KC) {
                 const int kc = MIN(KC, k - pc);
 
-                /* 所有线程协作打包共享的 Bp；omp for 末尾有隐式 barrier */
 #pragma omp for schedule(static)
                 for (int jp = 0; jp < nc; jp += NR)
-                    pack_B_panel(kc, MIN(NR, nc - jp),
+                    pack_B_micro(kc, MIN(NR, nc - jp),
                                  B + (size_t)pc * ldb + jc + jp, ldb,
                                  Bp + (size_t)jp * kc);
 
-                /* 不同线程负责 C 的不同行块，互不冲突，无需加锁 */
 #pragma omp for schedule(dynamic)
                 for (int ic = 0; ic < m; ic += MC) {
                     const int mc = MIN(MC, m - ic);
@@ -172,6 +169,62 @@ static void gemm_packed(int m, int n, int k,
         free(Ap);
     }
     free(Bp);
+}
+
+/*
+ * 融合广播专用接口（要求 k <= KC）：
+ * - 当 b_prepacked == 1 时，B 已按 NR=8 微面板打包为 gemm_pad(n, NR) * k 连续缓冲，
+ *   任意列块 jc 的指针直接是 B + jc * k，完全跳过本地 pack_B。
+ * - 当 a_prepacked == 1 时，A 已按 MR=6 微面板打包为 gemm_pad(m, MR) * k 连续缓冲，
+ *   任意行块 ic 的指针直接是 A + ic * k，完全跳过本地 pack_A。
+ */
+void gemm_v4_omp_accumulate_fused(int m, int n, int k,
+                                  const double *A, int lda,
+                                  const double *B, int ldb,
+                                  double *C, int ldc,
+                                  int a_prepacked, int b_prepacked)
+{
+    if (!a_prepacked && !b_prepacked) {
+        gemm_packed(m, n, k, A, lda, B, ldb, C, ldc, 1, 0);
+        return;
+    }
+
+    double *Bp_scratch = b_prepacked ? NULL : aligned_alloc(64, sizeof(double) * KC * NC);
+
+#pragma omp parallel
+    {
+        double *Ap_scratch = a_prepacked ? NULL : aligned_alloc(64, sizeof(double) * MC * KC);
+
+        for (int jc = 0; jc < n; jc += NC) {
+            const int nc = MIN(NC, n - jc);
+            const double *Bp_cur;
+
+            if (b_prepacked) {
+                Bp_cur = B + (size_t)jc * k;
+            } else {
+#pragma omp for schedule(static)
+                for (int jp = 0; jp < nc; jp += NR)
+                    pack_B_micro(k, MIN(NR, nc - jp), B + jc + jp, ldb,
+                                 Bp_scratch + (size_t)jp * k);
+                Bp_cur = Bp_scratch;
+            }
+
+#pragma omp for schedule(dynamic)
+            for (int ic = 0; ic < m; ic += MC) {
+                const int mc = MIN(MC, m - ic);
+                const double *Ap_cur;
+                if (a_prepacked) {
+                    Ap_cur = A + (size_t)ic * k;
+                } else {
+                    pack_A(mc, k, A + (size_t)ic * lda, lda, Ap_scratch);
+                    Ap_cur = Ap_scratch;
+                }
+                macro_kernel(mc, nc, k, Ap_cur, Bp_cur, C + (size_t)ic * ldc + jc, ldc);
+            }
+        }
+        free(Ap_scratch);
+    }
+    free(Bp_scratch);
 }
 
 void gemm_v3_simd(int n, const double *A, const double *B, double *C)

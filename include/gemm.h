@@ -1,13 +1,24 @@
 /*
  * gemm.h - 所有 GEMM 版本的统一接口
  *
- * 计算 C = A * B，A/B/C 都是 n x n 的行主序（row-major）双精度方阵。
- * 每个版本内部会先把 C 清零，再累加。
+ * 计算 C = A * B，A/B/C 都是行主序（row-major）双精度矩阵。
+ * 方阵接口内部会先把 C 清零，再累加。
  */
 #ifndef GEMM_H
 #define GEMM_H
 
 #include <stddef.h>
+
+#define GEMM_MR 6
+#define GEMM_NR 8
+#define GEMM_MC 72
+#define GEMM_KC 256
+#define GEMM_NC 2048
+
+static inline int gemm_pad(int x, int align)
+{
+    return ((x + align - 1) / align) * align;
+}
 
 typedef void (*gemm_fn)(int n, const double *A, const double *B, double *C);
 
@@ -24,7 +35,6 @@ void gemm_v4_omp(int n, const double *A, const double *B, double *C);
 
 /*
  * 通用版本：C(m x n) = A(m x k) * B(k x n)，行主序，lda/ldb/ldc 为行跨度。
- * MPI 版本里每个进程只算 A 的若干行，需要这个非方阵接口。
  */
 void gemm_v4_omp_general(int m, int n, int k,
                          const double *A, int lda,
@@ -36,5 +46,20 @@ void gemm_v4_omp_accumulate(int m, int n, int k,
                             const double *A, int lda,
                             const double *B, int ldb,
                             double *C, int ldc);
+
+/*
+ * 供 2D SUMMA 融合广播使用（Issue #2）：
+ * - gemm_pack_A_panel: 将 m x k 的 A 子块直接打包成 MR=6 连续微面板 (需 gemm_pad(m, MR) * k 个 double)
+ * - gemm_pack_B_panel: 将 k x n 的 B 子块直接打包成 NR=8 连续微面板 (需 gemm_pad(n, NR) * k 个 double)
+ * - gemm_v4_omp_accumulate_fused: 要求 k <= GEMM_KC；当 a_prepacked/b_prepacked 为 1 时，
+ *   直接消费已打包好的 Ap/Bp 缓冲，跳过本地重复 Packing。
+ */
+void gemm_pack_A_panel(int m, int k, const double *A, int lda, double *Ap);
+void gemm_pack_B_panel(int k, int n, const double *B, int ldb, double *Bp);
+void gemm_v4_omp_accumulate_fused(int m, int n, int k,
+                                  const double *A, int lda,
+                                  const double *B, int ldb,
+                                  double *C, int ldc,
+                                  int a_prepacked, int b_prepacked);
 
 #endif

@@ -1,24 +1,39 @@
 # gemm-opt：从三重循环到 AVX2 微内核、Hierarchical Roofline 与 2D SUMMA
 
-从最朴素的三重循环出发，依次引入 **访存顺序重排 → Cache 分块 → 数据打包（Packing）+ 6×8 AVX2/FMA 寄存器微内核 → OpenMP 多线程 → 1D MPI → 2D SUMMA + `MPI_Ibcast` 双缓冲通信计算重叠**，并配合实测多级存储带宽构建 **Hierarchical Roofline 模型** 定量解释每一步的硬件瓶颈。
+从最朴素的三重循环出发，依次引入 **访存顺序重排 → Cache 分块 → 数据打包（Packing）+ 6×8 AVX2/FMA 寄存器微内核 → OpenMP 多线程 → 1D MPI → 2D SUMMA（含 `MPI_Ibcast` 双缓冲与 Packing-Broadcast 融合）**，并配合实测多级存储带宽构建 **Hierarchical Roofline 模型** 定量分析硬件瓶颈。
 
-在一台 2 核 Haswell 虚拟机上，双精度矩阵乘法（DGEMM）从 **0.49 GFLOPS 提升至 48.0–55.0 GFLOPS（约 97–112 倍）**，达到 OpenBLAS 的 **76%–87%**、理论浮点峰值的 **65%–75%**。所有版本均与 OpenBLAS 校验精度（包含非对齐质数尺寸边界测试）。
+在一台 2 核 Haswell 虚拟机上，严格同尺寸实测：
+- **`n = 1536`（非 2 的幂次公平基线）**：`v0_naive` 27.54s（0.26 GFLOPS）→ `v4_omp` 0.137s（53.1 GFLOPS），**同尺寸实测提速 202×**（达 OpenBLAS 70.0 GFLOPS 的 76%）；
+- **`n = 2048`（含 2D SUMMA 同尺寸对照）**：`v0_naive` 107.02s（0.16 GFLOPS，受 2 的幂次跨步组相联冲突缺失影响）→ `v4_omp` / `summa_fused_b` 0.317s（54.1 GFLOPS），**同尺寸实测提速 337×**；
+- **`n = 4096`**：`v4_omp` 55.5 GFLOPS、`summa_fused_ab`（`2×1` 网格）55.6 GFLOPS，达 OpenBLAS（69.2 GFLOPS）的 **80.4%**、理论双核峰值（73.6 GFLOPS）的 **75.6%**。
 
 ![performance](results/gflops.png)
 
-## 单机各版本实测一览
+## 实验口径与计时边界（Response to Issue #1）
+
+为保证不同版本之间严格可比，所有基准统一以下口径：
+- **单机 `bench`**：仅计时 GEMM 内核本身（含内部 `C` 清零与全部计算），不包含矩阵分配、随机初始化和 OpenBLAS 精度校验。每个尺寸先预热 1 次，再按耗时自适应重复 `reps = 1..7` 次，报告**中位数（median）及 min–max 波动范围**（原始数据见 `results/bench.csv`）。
+- **分布式 `mpi_summa`**：计时区间由前后 `MPI_Barrier` 对齐，包含 `C_loc` 清零、根进程面板打包（`pack_s`）、`MPI_Bcast/Ibcast` 与 `MPI_Waitall`（`wait_s`）以及全部本地微内核累加（`comp_s`）；不包含进程网格构建、初始局部矩阵生成和计时后的精度收集校验。预热 1 次后重复 `3..5` 次报告中位数与 min–max（原始数据见 `results/summa.csv`）。
+- **同尺寸加速比**：所有加速比均严格取**同一矩阵规模 `n`** 下 `median_s(v0) / median_s(v)` 计算，不做跨尺寸吞吐量相除。
+
+## 严格同尺寸实测一览
 
 测试平台：Intel Xeon @ 2.30GHz（Haswell，AVX2 + FMA），2 核，L1d 32KB / L2 256KB / L3 45MB，GCC 13.3 `-O3 -march=native`。
 
-| 版本 | 关键技术 | n=1024 GFLOPS | n=2048 GFLOPS | n=4096 GFLOPS | 相对 v0 加速 (n=1024) |
+| 版本 | 关键技术 | `n=1024` 中位数 GFLOPS (同尺寸加速) | `n=1536` 中位数 GFLOPS (同尺寸加速) | `n=2048` 中位数 GFLOPS (同尺寸加速) | `n=4096` 中位数 GFLOPS |
 |---|---|---:|---:|---:|---:|
-| `v0_naive` | 三重循环 `i-j-k` | 0.49 | – | – | 1× |
-| `v1_reorder` | 循环重排 `i-k-j`（连续访存 + 自动向量化） | 4.70 | 2.65 | – | 9.5× |
-| `v2_blocked` | 三维 Cache 分块 | 7.93 | 7.68 | 7.12 | 16× |
-| `v3_simd` | Packing + 6×8 AVX2/FMA 寄存器微内核（单核） | 23.3 | 22.8 | 23.8 | 47× |
-| `v4_omp` | `v3` + OpenMP（2 线程） | 44.7 | 46.1 | 48.0 | **91×** |
-| `summa_async` | 2D SUMMA + `MPI_Ibcast` 双缓冲（2×1 网格） | – | – | **55.0** | – |
-| `openblas` | 参考基线：OpenBLAS 0.3（2 线程） | 59.2 | 61.0 | 63.1 | 120× |
+| `v0_naive` | 三重循环 `i-j-k` | 0.66 (1.0×) | 0.26 (1.0×) | 0.16 (1.0×) | – |
+| `v1_reorder` | 循环重排 `i-k-j` | 5.44 (8.2×) | 5.52 (21.0×) | 3.98 (24.8×) | – |
+| `v2_blocked` | 三维 Cache 分块 | 8.59 (13.0×) | 9.04 (34.3×) | 9.00 (56.1×) | 8.24 |
+| `v3_simd` | Packing + 6×8 AVX2/FMA（单核） | 25.87 (39.2×) | 25.98 (98.7×) | 27.43 (170.8×) | 28.13 |
+| `v4_omp` | `v3` + OpenMP（2 线程） | 29.53* (44.8×) | **53.07 (201.6×)** | **54.13 (337.2×)** | **55.50** |
+| `summa_fused_b` | 2D SUMMA + 融合 B 打包（`2×1`） | 53.76 (81.6×) | – | **54.10 (337.0×)** | 54.87 |
+| `summa_fused_ab` | 2D SUMMA + 融合 A+B 打包（`2×1`） | **54.11 (82.1×)** | – | 52.50 (327.0×) | **55.61** |
+| `openblas` | 参考基线：OpenBLAS 0.3（2 线程） | 33.45* (50.8×) | 70.04 (266.1×) | 70.51 (439.2×) | 69.18 |
+
+> *注：在 `n=1024` 短耗时区间（<70ms），云虚拟机 vCPU 调度抖动导致该轮 `v4_omp` 与 `openblas` 出现明显波动（`v4_omp` min–max 为 `0.061s–0.104s`，而 `summa_fused_ab` 稳定在 `0.038s–0.041s`）；到 `n ≥ 1536` 时所有多核版本均稳定达到 `53–55.6 GFLOPS`（详细 min/max 见 `results/bench.csv`）。*
+
+![speedup](results/speedup.png)
 
 理论双精度峰值：$2.3\text{ GHz} \times 2\text{ FMA} \times 4\text{ double} \times 2\text{ flop} = \mathbf{36.8\text{ GFLOPS/核}}$，双核 **73.6 GFLOPS**。
 
@@ -36,109 +51,59 @@
 | DRAM 顺序读 | 128 MiB | 12.2 | 23.7 |
 | **DRAM STREAM Triad** | 384 MiB（总计） | **11.9** | **23.0** |
 
-由此得到单核 DRAM Roofline 拐点（Ridge Point）为 $36.8 / 11.9 = \mathbf{3.09\text{ FLOP/Byte}}$。结合各版本的真实访存流量绘制分层 Roofline 图：
+由此得到单核 DRAM Roofline 拐点（Ridge Point）为 $36.8 / 11.9 = \mathbf{3.09\text{ FLOP/Byte}}$：
 
 ![roofline](results/roofline.png)
 
-从图上可以清晰看到五次跃迁背后的硬件机理：
-
-1. **`v0_naive`（`AI_DRAM ≈ 0.028 FLOP/B`，0.49 GFLOPS）**：内层循环 `B[k*n + j]` 每次跨一整行（$\ge 8\text{ KiB}$），每拉取一条 64B Cache Line 只用其中 8B（浪费 7/8 带宽）并伴随严重 TLB miss，同时编译器无法向量化，落在左下角深访存受限区。
-2. **`v1_reorder`（`AI_DRAM = 0.25 FLOP/B`，n=2048 时 2.65 GFLOPS）**：改为 `i-k-j` 后，`C[i, :]`（16 KiB）常驻 L1d，但外层每换一个 `i` 都要把整张 `B` 从主存流式重读一遍（总主存流量 $8n^3$ 字节，算术强度 $2n^3 / 8n^3 = 0.25\text{ FLOP/B}$）。单核 DRAM Roofline 在该处的理论上限是 $11.9 \times 0.25 = 2.98\text{ GFLOPS}$，实测 **2.65 GFLOPS（达带宽上限的 89%）**——刚好贴在绿色 DRAM 斜线上，这正是 `v1` 随 $n$ 增大不断掉速的原因。
-3. **`v2_blocked`（为什么曲线变平了，却卡在 ~7.5 GFLOPS？）**：
-   - 分块后子块在 Cache 内复用，主存算术强度右移到 **`AI_DRAM ≈ 8.9 FLOP/B`**（越过了 `3.09` 的 DRAM 拐点），因此彻底摆脱了主存带宽限制，$n$ 从 1024 到 4096 性能曲线完全变平；
-   - **但为什么到不了 36.8 GFLOPS？** 看图中棕色虚线箭头指向左端的棕色方块：内层循环 `c[j] += a * b[j]` 每做 2 FLOP，都要在 L1d 上做 **1 次读 `b` + 1 次读 `c` + 1 次写 `c` = 24 Bytes**（`AI_L1 = 2/24 = 0.083 FLOP/B`）。按单核 L1 带宽上限估算 $81.9 \times 0.0833 = 6.83\text{ GFLOPS}$，实测 **7.12–7.98 GFLOPS**——正好撞上了 **L1 Load/Store 带宽天花板**！
-4. **`v3_simd`（`AI_L1 = 0.86`、`AI_DRAM = 29.2 FLOP/B`，23.8 GFLOPS）**：
-   - **6×8 寄存器分块微内核**：用 12 个 `ymm` 寄存器把 `C` 的 $6\times 8$ 小块钉在寄存器里累加完整个 `KC=256`，K 循环期间对 `C` **零访存**。每轮从 L1/L2 读 $6+8=14$ 个 `double`（112 B）完成 $6\times 8\times 2 = 96$ FLOP，**L1 算术强度暴涨 10.3 倍**，一举越过 L1 拐点（`0.45 FLOP/B`）进入计算受限区；
-   - **12 个独立累加器掩盖流水线延迟**：Haswell FMA 延迟 5 周期、吞吐 2 条/周期，根据 Little 定律至少需要 $5\times 2 = 10$ 条独立 FMA 才能填满流水线，12 个寄存器恰好满足且总用量 $12+2+1=15 \le 16$ 不溢出；
-   - **Packing**：把离散子块重排为微内核顺序读取的连续内存，消除 TLB miss 与跨步预取失效。单核达理论峰值的 **65%–75%**。
-5. **`v4_omp`（48.0 GFLOPS）**：在 `ic` 行块维度做 OpenMP 并行，各线程写 `C` 的不相交行块、无锁无竞争，共享 `Bp` 协作打包、私有 `Ap` 独立打包，双核加速比 **~2.0×**。
+1. **`v0_naive`**：按列访问 `B[k*n + j]` 导致每条 64B Cache Line 只用 8B；在 `n=2048`（行跨度 16 KiB）时还会触发严重的 8-way 组相联冲突缺失，性能骤降至 `0.16 GFLOPS`。
+2. **`v1_reorder`**：`i-k-j` 连续访存让主存算术强度提升至 `0.25 FLOP/B`，但大矩阵下每换一行 `i` 仍要重读整张 `B`，贴在 DRAM 带宽斜线上随 `n` 增大掉速。
+3. **`v2_blocked`**：三维分块将主存算术强度推到 `8.9 FLOP/B`（越过 DRAM 拐点，大矩阵不再掉速），但内层每做 2 FLOP 仍要在 L1 读写 24 字节（`AI_L1 = 0.083 FLOP/B`），正好卡在实测 L1 带宽上限（`81.9 × 0.083 = 6.8–9.0 GFLOPS`）。
+4. **`v3_simd` / `v4_omp`**：6×8 寄存器微内核把 `C` 块钉在 12 个 `ymm` 寄存器中累加完整个 `KC=256`，将 L1 算术强度放大 10.3 倍进入计算受限区；OpenMP 双核并行达 `53–55.5 GFLOPS`。
 
 ---
 
-## 分布式并行：从 1D 行划分到 2D SUMMA + 异步双缓冲
+## 2D SUMMA 与 Packing-Broadcast 融合消融实验（Response to Issue #2）
 
-### 1D 行划分（`src/mpi_gemm.c`）及其扩展性瓶颈
-`MPI_Scatterv` 按行切分 `A`，`MPI_Bcast` 广播**整张** `B`，各进程算完后 `MPI_Gatherv` 回收 `C`。实现简单，但每个进程都必须存完整的 `B`：
-- **单进程内存 $\Theta(n^2)$**：哪怕开 64 个进程，每个进程仍至少占一整张 `B`（$n=4096$ 时为 128 MiB 下限）；
-- **单进程通信量 $\Theta(n^2)$**：无法随进程数 $P$ 增加而缩减。
+### 为什么融合通信面板构造与 GEMM Packing？
+在原版 `mpi_summa.c` 中存在两次重复的内存布局整理：
+1. 广播前，根进程用 `memcpy` 将局部块拷入连续通信面板；
+2. 广播后，每个接收进程在 `gemm_v4_omp_accumulate` 中又把刚收到的面板重新 `pack_A`（`MR=6`）和 `pack_B`（`NR=8`）一遍。
 
-### 2D SUMMA 算法 + `MPI_Ibcast` 通信计算重叠（`src/mpi_summa.c`）
-采用 ScaLAPACK `pdgemm` 同款的 **二维笛卡尔网格 SUMMA 算法**（van de Geijn & Watts, 1997）：
-- 用 `MPI_Dims_create` + `MPI_Cart_create` 将 $P$ 个进程排成 $p_r \times p_c$ 网格，并用 `MPI_Cart_sub` 拆出**行通信子 `row_comm`** 与**列通信子 `col_comm`**；
-- 每个进程只持有局部子块 $A_{\text{loc}}, B_{\text{loc}}, C_{\text{loc}}$（大小均为 $\frac{n}{p_r}\times\frac{n}{p_c}$）以及宽度为 $k_b=256$ 的面板缓冲：
-  - **单进程内存降至 $\Theta(n^2 / P)$**；
-  - **单进程通信量降至 $\Theta(n^2 / \sqrt{P})$**；
-- **任意网格与任意矩阵尺寸支持**：沿 K 轴自动在进程列边界与进程行边界处切分面板，原生支持非方阵网格（如 $2\times 1$）与不可整除的质数尺寸（如 $n=517$）；
-- **`MPI_Ibcast` 双缓冲流水线（`async=1`）**：计算第 $s$ 步面板 $C_{\text{loc}} \mathrel{+}= A_{\text{panel}}[s\bmod 2] \cdot B_{\text{panel}}[s\bmod 2]$ 的同时，后台用非阻塞 `MPI_Ibcast` 预取第 $s+1$ 步面板，隐藏广播与同步开销。
+在 `include/gemm.h` / `src/gemm_packed.c` 中新增了独立打包入口（`gemm_pack_A_panel`、`gemm_pack_B_panel`）与直接消费预打包缓冲的 `gemm_v4_omp_accumulate_fused`（当 `kb ≤ KC = 256` 时，预打包缓冲可直接按 `Ap + ic * kb` / `Bp + jc * kb` 喂给 `macro_kernel`，接收端零重复打包）。
 
 ![summa_vs_1d](results/summa_vs_1d.png)
 
-$n=4096, k_b=256$ 实测对比（`results/mpi.csv`、`results/summa.csv`）：
+### 消融实验结果（`n = 4096, kb = 256, async = 1, reps = 3`，中位数）
 
-| 算法与配置 | 网格 | 总时间 (s) | 通信/同步开销 (s) | 计算 (s) | GFLOPS | 单进程内存 (MiB) | 与 OpenBLAS 相对误差 |
-|---|---|---:|---:|---:|---:|---:|---:|
-| 1D MPI (`2P × 1T`) | `2` (1D) | 3.071 | 0.090 | 2.982 | 44.7 | $\ge 256$ | `0.00e+00` |
-| 2D SUMMA (`1P × 2T`) | `1×1` | 2.498 | 0.067 | 2.432 | 55.0 | 400 | `0.00e+00` |
-| 2D SUMMA Sync (`MPI_Bcast`) | `2×1` | 2.660 | 0.090 | 2.570 | 51.7 | **204** | `0.00e+00` |
-| **2D SUMMA Async (`MPI_Ibcast`)** | **`2×1`** | **2.497** | **0.052 (-43%)** | **2.446** | **55.0** | **216** | `0.00e+00` |
-| 2D SUMMA Sync (`MPI_Bcast`) | `2×2` | 2.609 | 0.114 | 2.495 | 52.7 | **104** | `0.00e+00` |
-| **2D SUMMA Async (`MPI_Ibcast`)** | **`2×2`** | **2.576** | **0.065 (-43%)** | **2.511** | **53.4** | **112** | `0.00e+00` |
+| 网格 | 模式 | 端到端中位数 (s) | 波动范围 min–max (s) | Root Packing (s) | MPI Ibcast+Wait (s) | Local Compute (s) | 中位数 GFLOPS | 相对 Base | 单进程通信量 (MiB) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `2×1` | `summa_async` (Base) | 2.5545 | 2.493–2.822 | 0.0324 | 0.0365 | 2.4949 | 53.80 | 1.00× | 64.00 |
+| `2×1` | `summa_fused_b` | 2.5048 | 2.470–2.564 | 0.0402 | **0.0279** | 2.4342 | 54.87 | +2.0% | 64.00 |
+| `2×1` | **`summa_fused_ab`** | **2.4715** | **2.469–2.477** | 0.0372 | 0.0433 | **2.4099** | **55.61** | **+3.4%** | 64.02 |
+| `2×2` | `summa_async` (Base) | 2.8300 | 2.807–2.853 | 0.0348 | 0.1192 | 2.7472 | 48.57 | 1.00× | 64.00 |
+| `2×2` | `summa_fused_b` | 2.5830 | 2.576–2.601 | 0.0383 | **0.0517** | 2.5030 | 53.21 | +9.6% | 64.00 |
+| `2×2` | **`summa_fused_ab`** | **2.5710** | **2.549–2.594** | 0.0371 | 0.0792 | **2.4901** | **53.46** | **+10.1%** | 64.06 |
 
-几个值得注意的实测现象：
-- **内存严格按 $1/P$ 缩减**：从 `1×1` 的 400 MiB → `2×1` 的 204 MiB → `2×2` 的 **104 MiB**（已经低于单张 `B` 矩阵的 128 MiB 下限）；
-- **`MPI_Ibcast` 双缓冲显著隐藏通信开销**：在 `2×1` 和 `2×2` 网格上，非计算开销均降低了 **43%**（`90ms → 52ms`、`114ms → 65ms`），`2×1` 异步版追平了单进程双线程的 **55.0 GFLOPS**（达 OpenBLAS 的 **87%**）；
-- **为什么 SUMMA 反而比单机 `v4_omp`（48.0 GFLOPS）还快？** 因为 SUMMA 外层先把 $k_b=256$ 面板拷入连续紧凑的 `A_panel` / `B_panel`（仅 8 MiB），再送入 `gemm_v4_omp_accumulate`，大幅减少了原大矩阵跨行读取时的 TLB miss 与 Cache 冲突。
+**消融结论与 Trade-off 分析**：
+1. **收益明确，且在多进程网格（`2×2`）更显著**：融合后跳过接收端重复打包并省去临时 `Bp_scratch` / `Ap_scratch` 缓冲，降低了共享 L3/内存带宽争用，`2×1` 端到端提速 **+3.4%**（且抖动大幅收窄），`2×2` 端到端提速 **+10.1%**（`48.57 → 53.46 GFLOPS`），其中 `MPI Wait` 耗时最高下降 56%。
+2. **根进程打包开销**：`pack_s` 确实小幅上升约 `3–8 ms`（非连续跨行按 `MR/NR` 打包略慢于纯 `memcpy`），但远小于接收端省下的 `85–257 ms` 本地计算与等待时间。
+3. **边界 Padding 通信代价**：`n = 4096` 时 `m_loc = 2048` 向上对齐到 `MR = 6` 的倍数 `2052`，额外通信量仅 `+0.06 MiB`（`+0.09%`），可忽略不计。
+4. **耦合限制**：当前融合要求面板宽度 `kb <= KC (256)`；若未来在多机网络上需要更大的 `kb` 来摊薄网络延迟，只需按 `KC` 为步长将预打包面板分段即可解耦。
 
 ---
 
-## 正确性校验
+## 正确性校验与快速复现
 
-所有单机与分布式版本均以 OpenBLAS `cblas_dgemm` 为基准，采用范数相对误差 $\max|C-R| / \max|R|$ 校验（逐元素相对误差在真值接近 0 的元素上会被浮点舍入放大而产生假阳性）。
-
-`make test` 自动测试：
-1. 单机全部版本在 `n = 1, 7, 33, 100, 257`（均非 6 或 8 的倍数）下的边界拼块精度；
-2. 2D SUMMA 同步/异步模式在 `1×1`、`2×1`、`2×2` 进程网格、质数尺寸 `n = 517, kb = 64` 下的精度；
-全部 36 项测试均通过，误差 $< 10^{-15}$。
-
-## 快速复现
+`make test` 自动执行 39 项边界精度测试（单机 5 个非对齐尺寸 `1, 7, 33, 100, 257` + 2D SUMMA 三种融合模式在 `1×1 / 2×1 / 2×2` 网格、质数 `n = 517, kb = 64` 下的精度校验），全部以 OpenBLAS 为基准，范数相对误差 `< 1e-15`。
 
 ```bash
 sudo apt-get install libopenmpi-dev openmpi-bin libopenblas-dev
 pip install matplotlib numpy
 
-make                                                    # 编译 bench / mpi_gemm / mpi_summa / roofline_bench
-make test                                               # 36 项非对齐边界尺寸 + 多网格 SUMMA 正确性测试
-./bench 512 1024 2048 4096                              # 单机各版本对比
-./roofline_bench                                        # 多级缓存与 STREAM Triad 带宽实测
-mpirun -np 2 -x OMP_NUM_THREADS=1 ./mpi_gemm 4096       # 1D 行划分 MPI
-mpirun -np 4 -x OMP_NUM_THREADS=1 ./mpi_summa 4096 256 1  # 2D SUMMA (2x2 网格 + MPI_Ibcast 双缓冲)
-./scripts/run_all.sh                                    # 一键跑完全部实验并重新生成 results/*.png
+make                                                          # 编译全部目标
+make test                                                     # 39 项边界与融合模式正确性测试
+./bench 1024 1536 2048                                        # 单机同尺寸中位数基准
+./roofline_bench                                              # 多级缓存与 STREAM Triad 带宽实测
+mpirun -np 4 -x OMP_NUM_THREADS=1 ./mpi_summa 4096 256 1 2 3  # 2D SUMMA Fused-AB (2x2, 3次中位数)
+./scripts/run_all.sh                                          # 一键复现全部实验并重新画图
 ```
-
-## 目录结构
-
-```
-include/gemm.h          统一接口（含 C = A*B 与 C += A*B 累加接口）
-src/gemm_basic.c        v0 朴素 / v1 循环重排 / v2 Cache 分块
-src/gemm_packed.c       v3 Packing + 6×8 AVX2/FMA 微内核 / v4 OpenMP
-src/roofline_bench.c    L1 / L2 / L3 顺序读与 DRAM STREAM Triad 带宽基准
-src/mpi_gemm.c          1D 行划分 MPI + OpenMP
-src/mpi_summa.c         2D 笛卡尔网格 SUMMA + MPI_Ibcast 双缓冲重叠
-src/bench.c             单机正确性校验与计时驱动
-scripts/run_all.sh      一键复现全部实验
-scripts/plot.py         生成性能曲线、加速比、Hierarchical Roofline、1D vs 2D SUMMA 图
-results/                实测 CSV 数据与 PNG 图表
-```
-
-## 后续可继续深入的方向
-
-- **冲击 OpenBLAS 剩下的 ~13%**：在 `kernel_6x8` 中加入 `_mm_prefetch` 软件预取下一块 `A`/`B` 与 `C`、K 循环 4 路展开并用内联汇编固定寄存器分配，消除编译器指令调度抖动。
-- **多机集群实测强/弱扩展性**：在多节点 InfiniBand 网络上测试 $P = 4, 16, 64$ 时 `MPI_Ibcast` 双缓冲与面板宽度 $k_b$ 对跨节点通信隐藏的效果。
-- **AVX-512 / CUDA 移植**：在 AVX-512（32 个 `zmm` 寄存器）上扩展为 $14\times 16$ 微内核；在 GPU 上用 Shared Memory 双缓冲 + Warp Tile 实现高性能 SGEMM/DGEMM。
-
-## 参考资料
-
-- K. Goto, R. van de Geijn. *Anatomy of High-Performance Matrix Multiplication*. ACM TOMS, 2008.
-- F. Van Zee, R. van de Geijn. *BLIS: A Framework for Rapidly Instantiating BLAS Functionality*. ACM TOMS, 2015.
-- S. Williams, A. Waterman, D. Patterson. *Roofline: An Insightful Visual Performance Model for Multicore Architectures*. CACM, 2009.
-- R. van de Geijn, J. Watts. *SUMMA: Scalable Universal Matrix Multiplication Algorithm*. Concurrency: Practice and Experience, 1997.
